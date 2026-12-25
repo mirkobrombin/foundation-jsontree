@@ -28,6 +28,12 @@ enum Kind {
 // Names a value of a document.
 struct Node {
     index usize
+
+    // Returns a number that no other value of the document has, to remember
+    // values by.
+    fn Number(self) usize {
+        self.index
+    }
 }
 
 // A JSON document.

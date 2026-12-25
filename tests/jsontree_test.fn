@@ -119,6 +119,15 @@ test "values are found" {
     expect(at(document, "/servers/00") == "none")
     expect(at(document, "/servers/-") == "none")
     expect(at(document, "servers") == "none" && at(document, "/~2") == "none")
+    const same = document.Find("servers") else {
+        panic("no servers")
+    }
+    const root = document.Root()
+    const field = document.Field(root, "servers") else {
+        panic("no servers")
+    }
+    expect(same.Number() == field.Number())
+    expect(same.Number() != root.Number())
     var keys = ""
     document.EachField(
         document.Root(),

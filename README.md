@@ -7,7 +7,7 @@ path, by key and by place, as often as needed.
 - `String`, `Integer`, `Float` and `Bool` return the value at a path such as `servers.0.port`.
 - `Find` and `Pointer` find a value, the second one by a JSON pointer such as `/servers/0/port`. `Root`,
   `Field`, `Item`, `Each` and `EachField` walk through them, and `Kind`, `Len`, `AsString`, `AsInteger`,
-  `AsFloat` and `AsBool` tell what they are.
+  `AsFloat` and `AsBool` tell what they are. `Number` names a value of the document for later.
 - `Raw` returns a value as it is written, which keeps numbers of any size whole.
 - `Same` compares values by what they mean. The order of keys does not count, and `1.0` is `1`.
 - `Text` and `Pretty` write a document. `NewWriter` and `NewPrettyWriter` write one value by value.
