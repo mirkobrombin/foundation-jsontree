@@ -1,0 +1,281 @@
+package jsontree
+
+import octets
+import std.fs
+import std.text
+
+fn tree(source String) Document {
+    const out = Parse(source) else reason {
+        panic(source + ": " + reason)
+    }
+    out
+}
+
+fn taken(&from octets.Reader, size u64) octets.Octets {
+    const part = from.Take(usize.From(size)) else {
+        panic("suite is cut short")
+    }
+    part
+}
+
+fn sized(&from octets.Reader) u64 {
+    const size = from.Big(4) else {
+        panic("suite is cut short")
+    }
+    size
+}
+
+// Checks a file of the suite and tells whether it was read.
+fn tried(name String, data octets.Octets, value octets.Octets) bool {
+    const source = data.Text() else {
+        return false
+    }
+    const document = Parse(source) else reason {
+        expect(text.StartsWith(reason, "line "))
+        return false
+    }
+    // What was read is the same after writing it in both ways.
+    const again = tree(document.Text())
+    const pretty = tree(document.Pretty())
+    expect(document.Same(document.Root(), again, again.Root()))
+    expect(document.Same(document.Root(), pretty, pretty.Root()))
+    expect(again.Text() == document.Text())
+    if !value.IsEmpty() {
+        const written = value.Text() else {
+            panic("text")
+        }
+        const want = tree(written)
+        if !document.Same(document.Root(), want, want.Root()) {
+            panic(name + " is " + document.Text() + " not " + written)
+        }
+    }
+    true
+}
+
+test "the JSON test suite" {
+    const file = fs.ReadBytesSync("testdata/suite.bin", 4194304) else {
+        panic("cannot read the suite")
+    }
+    const all = octets.FromBytes(file)
+    var from = octets.Read($all)
+    var seen = 0
+    while from.Left() > 0 {
+        const kind = from.Byte() else {
+            panic("suite is cut short")
+        }
+        const nameSize = sized(&from)
+        const dataSize = sized(&from)
+        const valueSize = sized(&from)
+        const name = taken(&from, nameSize).Text() else {
+            panic("name")
+        }
+        const data = taken(&from, dataSize)
+        const value = taken(&from, valueSize)
+        const read = tried(name, data, value)
+        if (kind == 121 && !read) || (kind == 110 && read) {
+            panic("wrong about " + name)
+        }
+        seen += 1
+    }
+    expect(seen == 318)
+}
+
+fn config() String {
+    "{\"servers\": [{\"host\": \"a\", \"port\": 80}, {\"port\": 1.5}],\n" +
+        "\"a/b\": {\"m~n\": true, \"\": null}, \"big\": 12345678901234567890," +
+        " \"x.y\": \"\\u00e8\\n\\ud83d\\ude00\", \"twice\": 1, \"twice\": 2}"
+}
+
+fn whole(found Option<i64>) i64 {
+    const value = found else {
+        return -1
+    }
+    value
+}
+
+fn at(document Document, pointer String) String {
+    const node = document.Pointer(pointer) else {
+        return "none"
+    }
+    document.TextOf(node)
+}
+
+test "values are found" {
+    const document = tree(config())
+    expect(whole(document.Integer("servers.0.port")) == 80)
+    expect(whole(document.Integer("twice")) == 2)
+    expect(document.Integer("servers.1.port").IsNone())
+    expect(document.Integer("big").IsNone())
+    expect(document.Integer("servers.+0.port").IsNone())
+    expect(document.Float("servers.1.port").IsSome())
+    expect(document.String("servers.0.host").IsSome())
+    expect(document.String("servers.2.host").IsNone())
+    expect(document.Bool("servers").IsNone())
+    expect(at(document, "") == document.Text())
+    expect(at(document, "/a~1b/m~0n") == "true")
+    expect(at(document, "/a~1b/") == "null")
+    expect(at(document, "/x.y") == "\"è\\n😀\"")
+    expect(at(document, "/big") == "12345678901234567890")
+    expect(at(document, "/servers/00") == "none")
+    expect(at(document, "/servers/-") == "none")
+    expect(at(document, "servers") == "none" && at(document, "/~2") == "none")
+    var keys = ""
+    document.EachField(
+        document.Root(),
+        fn(key String, value Node) void capture(document, &keys) {
+            keys += key + format(document.Kind(value))
+        }
+    )
+    expect(keys == "servers[a/b{big1x.y'twice1twice1")
+}
+
+fn format(kind Kind) String {
+    match kind {
+        Null: "0"
+        Bool: "?"
+        Integer: "1"
+        Float: "."
+        String: "'"
+        List: "["
+        Map: "{"
+    }
+}
+
+test "large maps are found too" {
+    var into = NewWriter()
+    into.StartMap()
+    var at i64 = 0
+    while at < 300 {
+        into.Key("k" + number(at))
+        into.Integer(at * 3)
+        at += 1
+    }
+    into.Key("k7")
+    into.Integer(-7)
+    into.End()
+    const written = into.Finish() else reason {
+        panic(reason)
+    }
+    const document = tree(written)
+    expect(whole(document.Integer("k299")) == 897)
+    expect(whole(document.Integer("k7")) == -7)
+    expect(document.Find("k300").IsNone())
+}
+
+fn number(value i64) String {
+    var into = NewWriter()
+    into.Integer(value)
+    const out = into.Finish() else reason {
+        panic(reason)
+    }
+    out
+}
+
+fn alike(left String, right String) bool {
+    const first = tree(left)
+    const second = tree(right)
+    const out = first.Same(first.Root(), second, second.Root())
+    expect(second.Same(second.Root(), first, first.Root()) == out)
+    out
+}
+
+test "values are compared by what they mean" {
+    expect(alike("1", "1.0") && alike("100", "1e2") && alike("-0", "0.0"))
+    expect(alike("0.01e1", "1E-1") && !alike("1", "-1") && !alike("10", "1"))
+    expect(!alike("12345678901234567890", "12345678901234567891"))
+    expect(!alike("1e999999999999999999999", "2e999999999999999999999"))
+    expect(alike("{\"a\":1,\"b\":[2]}", "{\"b\":[2.0],\"a\":1}"))
+    expect(!alike("{\"a\":1}", "{\"a\":1,\"b\":2}"))
+    expect(alike("{\"a\":0,\"a\":1}", "{\"a\":1}"))
+    expect(!alike("[1,2]", "[2,1]") && !alike("[1]", "[1,1]"))
+    expect(!alike("null", "false") && !alike("true", "false"))
+    expect(!alike("\"1\"", "1") && alike("\"\\u0041\"", "\"A\""))
+}
+
+test "deep values are compared in one go" {
+    var source = "1"
+    var left = 500
+    while left > 0 {
+        source = "{\"a\":" + source + "}"
+        left -= 1
+    }
+    expect(alike(source, source))
+    expect(!alike(source, "{\"a\":" + source + "}"))
+}
+
+fn wrong(source String) String {
+    match Parse(source) {
+        Ok(document): ""
+        Err(reason): text.Copy(reason)
+    }
+}
+
+test "errors tell the place" {
+    expect(wrong("{\"a\": 1,\n \"è\": x}") ==
+        "line 2, column 7: expected a value")
+    expect(wrong("[1 2]") ==
+        "line 1, column 4: expected a comma or the end of the list")
+    expect(wrong("[1,]") == "line 1, column 4: expected a value")
+    expect(wrong("{\"a\" 1}") ==
+        "line 1, column 6: expected a colon after the key")
+    expect(wrong("1 2") == "line 1, column 3: there is more after the value")
+    expect(wrong("\"\\ud800\"") ==
+        "line 1, column 8: half of a character stands alone")
+}
+
+fn mistake(write fn(&Writer) void) String {
+    var into = NewWriter()
+    write(&into)
+    match into.Finish() {
+        Ok(out): text.Copy(out)
+        Err(reason): text.Copy(reason)
+    }
+}
+
+test "documents are written" {
+    expect(mistake(fn(&into Writer) void {
+        into.StartMap()
+        into.Key("a\t\"")
+        into.StartList()
+        into.Float(0.1)
+        into.Null()
+        into.StartMap()
+        into.End()
+        into.End()
+        into.Key("b")
+        into.String("\\ è\r")
+        into.End()
+    }) == "{\"a\\t\\\"\":[0.1,null,{}],\"b\":\"\\\\ è\\r\"}")
+    expect(tree("{\"a\":[1,{}],\"b\":[]}").Pretty() ==
+        "{\n  \"a\": [\n    1,\n    {}\n  ],\n  \"b\": []\n}\n")
+    expect(mistake(fn(&into Writer) void {
+        into.StartMap()
+        into.Integer(1)
+        into.End()
+    }) == "a map needs a key")
+    expect(mistake(fn(&into Writer) void {
+        into.StartList()
+        into.Key("a")
+        into.End()
+    }) == "a key has no place here")
+    expect(mistake(fn(&into Writer) void {
+        into.StartMap()
+        into.Key("a")
+        into.End()
+    }) == "a key has no value")
+    expect(mistake(fn(&into Writer) void {
+        into.StartList()
+    }) == "a list or map is not ended")
+    expect(mistake(fn(&into Writer) void {
+        into.Null()
+        into.Null()
+    }) == "a document holds one value")
+    expect(mistake(fn(&into Writer) void {
+        const none = 0.0
+        into.Float(1.0 / none)
+    }) == "JSON has no infinite numbers")
+    expect(mistake(fn(&into Writer) void {
+        into.End()
+    }) == "nothing is open")
+    expect(mistake(fn(&into Writer) void {}) == "nothing is written")
+}

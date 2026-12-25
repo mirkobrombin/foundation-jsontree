@@ -1,0 +1,78 @@
+package jsontree
+
+import octets
+
+// A number as its digits, without zeros at either end, and the power of ten of
+// the last one. Two numbers are as large when all of this is the same.
+struct exact {
+    negative bool
+    digits octets.Octets
+    power i64
+}
+
+fn exactOf(written String) exact {
+    const data = octets.FromText(written)
+    var out = exact {
+        negative = data.At(0) == 45
+        digits = octets.New()
+        power = 0
+    }
+    var at usize = 0
+    var after = false
+    while at < data.Len() && (data.At(at) | 32) != 101 {
+        const code = data.At(at)
+        at += 1
+        if code == 46 {
+            after = true
+        }
+        if code < 48 || code > 57 {
+            continue
+        }
+        if after {
+            out.power -= 1
+        }
+        if code != 48 || !out.digits.IsEmpty() {
+            out.digits.Push(code)
+        }
+    }
+    out.power += powerAt(data, at)
+    var size = out.digits.Len()
+    while size > 0 && out.digits.At(size - 1) == 48 {
+        size -= 1
+        out.power += 1
+    }
+    out.digits.Resize(size, 0)
+    if size == 0 return exact {
+        negative = false
+        digits = octets.New()
+        power = 0
+    }
+    out
+}
+
+// Reads the power after an `e`. Beyond a thousand million millions it does not
+// grow any more.
+fn powerAt(data octets.Octets, start usize) i64 {
+    var out i64 = 0
+    var negative = false
+    var at = start + 1
+    while at < data.Len() {
+        const code = data.At(at)
+        if code == 45 {
+            negative = true
+        }
+        if code >= 48 && code <= 57 && out < 1000000000000000 {
+            out = out * 10 + octets.Signed(code) - 48
+        }
+        at += 1
+    }
+    if negative return -out
+    out
+}
+
+fn sameNumber(left String, right String) bool {
+    const first = exactOf(left)
+    const second = exactOf(right)
+    first.negative == second.negative && first.power == second.power &&
+        first.digits.Equal(second.digits)
+}

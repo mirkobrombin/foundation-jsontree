@@ -1,0 +1,416 @@
+package jsontree
+
+import octets
+import reals
+import std.format
+import std.parse
+import std.text
+import vec
+
+// Tells what a value is.
+enum Kind {
+    // Nothing.
+    Null
+    // True or false.
+    Bool
+    // A number without a point and without a power of ten.
+    Integer
+    // Any other number.
+    Float
+    // A string.
+    String
+    // A list of values.
+    List
+    // A map of strings to values.
+    Map
+}
+
+// Names a value of a document.
+struct Node {
+    index usize
+}
+
+// A JSON document.
+struct Document {
+    data octets.Octets
+    nodes vec.Words
+    kids vec.Words
+    // Holds the values of maps that are too large to look through.
+    names vec.Map<usize>
+    root usize
+
+    // Returns the value of the whole document.
+    fn Root(self) Node {
+        Node { index = self.root }
+    }
+
+    fn part(self, node Node, place usize) usize {
+        usize.From(self.nodes.At(node.index * 5 + place))
+    }
+
+    fn code(self, node Node) u64 {
+        self.nodes.At(node.index * 5)
+    }
+
+    // Tells what a value is.
+    fn Kind(self, node Node) Kind {
+        const code = self.code(node)
+        if code == 0 return .Null
+        if code < 3 return .Bool
+        if code == 3 return .Integer
+        if code == 4 return .Float
+        if code == 5 return .String
+        .List if code == 6 else .Map
+    }
+
+    // Counts the values of a list or a map.
+    fn Len(self, node Node) usize {
+        const code = self.code(node)
+        if code < 6 return 0
+        const count = self.part(node, 2) - self.part(node, 1)
+        if code == 6 return count
+        count / 2
+    }
+
+    fn kid(self, node Node, place usize) Node {
+        const at = self.part(node, 1) + place
+        Node { index = usize.From(self.kids.At(at)) }
+    }
+
+    // Finds a value of a list by its place, counted from zero.
+    fn Item(self, list Node, place usize) Option<Node> {
+        if self.code(list) != 6 || place >= self.Len(list) return .None
+        .Some(self.kid(list, place))
+    }
+
+    // Finds the value of a map under a key. When the key is there more than
+    // once, the last value counts.
+    fn Field(self, map Node, key String) Option<Node> {
+        if self.code(map) != 7 return .None
+        var left = self.Len(map)
+        if left > 16 {
+            const found = self.names.At(nameOf(map.index, key), same) else {
+                return .None
+            }
+            return .Some(Node { index = found })
+        }
+        const wanted = octets.FromText(key)
+        while left > 0 {
+            left -= 1
+            if self.isNamed(self.kid(map, left * 2), wanted) {
+                return .Some(self.kid(map, left * 2 + 1))
+            }
+        }
+        .None
+    }
+
+    fn isNamed(self, key Node, name octets.Octets) bool {
+        const from = self.part(key, 1)
+        self.part(key, 2) - from == name.Len() && self.data.Holds(name, from)
+    }
+
+    // Visits the values of a list.
+    fn Each(self, list Node, visit fn(Node) void) void {
+        if self.code(list) != 6 return
+        const count = self.Len(list)
+        var at usize = 0
+        while at < count {
+            visit(self.kid(list, at))
+            at += 1
+        }
+    }
+
+    // Visits the keys and values of a map in the order they are written.
+    fn EachField(self, map Node, visit fn(String, Node) void) void {
+        if self.code(map) != 7 return
+        const count = self.Len(map)
+        var at usize = 0
+        while at < count {
+            const key = self.stringOf(self.kid(map, at * 2))
+            visit(key, self.kid(map, at * 2 + 1))
+            at += 1
+        }
+    }
+
+    // Finds a value by its path: keys and places in lists joined by dots,
+    // such as `servers.0.port`. For a key with a dot in it use `Pointer`.
+    fn Find(self, path String) Option<Node> {
+        self.walk(path, 46, false)
+    }
+
+    // Finds a value by a JSON pointer, such as `/servers/0/port`, after RFC
+    // 6901. The empty text is the whole document.
+    fn Pointer(self, pointer String) Option<Node> {
+        if pointer == "" return .Some(self.Root())
+        const path = octets.FromText(pointer)
+        if path.At(0) != 47 return .None
+        const rest = path.Part(1, path.Len()).Text() else {
+            return .None
+        }
+        self.walk(rest, 47, true)
+    }
+
+    fn walk(self, path String, sign u64, escapes bool) Option<Node> {
+        const all = octets.FromText(path)
+        var node = self.Root()
+        var start usize = 0
+        while start <= all.Len() {
+            var end = all.Len()
+            match all.Find(sign, start) {
+                Some(found): {
+                    end = found
+                }
+                None: {}
+            }
+            var part = all.Part(start, end)
+            if escapes {
+                const plain = unescaped(part) else {
+                    return .None
+                }
+                part = plain
+            }
+            const key = part.Text() else {
+                return .None
+            }
+            const next = self.child(node, key, escapes) else {
+                return .None
+            }
+            node = next
+            start = end + 1
+        }
+        .Some(node)
+    }
+
+    fn child(self, node Node, key String, strict bool) Option<Node> {
+        if self.code(node) != 6 return self.Field(node, key)
+        // Pointers allow one way to write a place only.
+        if strict && text.StartsWith(key, "0") && key != "0" return .None
+        if text.StartsWith(key, "+") return .None
+        const place = parse.Usize(key) else {
+            return .None
+        }
+        self.Item(node, place)
+    }
+
+    fn stringOf(self, node Node) String {
+        const part = self.data.Part(self.part(node, 1), self.part(node, 2))
+        const out = part.Text() else {
+            return ""
+        }
+        out
+    }
+
+    // Returns a value as it is written in the source, with its quotes.
+    fn Raw(self, node Node) String {
+        const part = self.data.Part(self.part(node, 3), self.part(node, 4))
+        const out = part.Text() else {
+            return ""
+        }
+        out
+    }
+
+    // Returns the string a value is, or nothing when it is another kind.
+    fn AsString(self, node Node) Option<String> {
+        if self.code(node) != 5 return .None
+        .Some(self.stringOf(node))
+    }
+
+    // Returns the integer a value is, or nothing when it does not fit in 64
+    // bits. `Raw` returns larger ones.
+    fn AsInteger(self, node Node) Option<i64> {
+        if self.code(node) != 3 return .None
+        const value = parse.I64(self.stringOf(node)) else {
+            return .None
+        }
+        .Some(value)
+    }
+
+    // Returns the number a value is, whole ones too, or nothing when it is too
+    // large for 64 bits.
+    fn AsFloat(self, node Node) Option<f64> {
+        const code = self.code(node)
+        if code != 3 && code != 4 return .None
+        const found = reals.Scan(self.stringOf(node))
+        if found.Overflow return .None
+        .Some(found.Value)
+    }
+
+    // Returns the boolean a value is.
+    fn AsBool(self, node Node) Option<bool> {
+        const code = self.code(node)
+        if code != 1 && code != 2 return .None
+        .Some(code == 2)
+    }
+
+    // Returns the string at a path, or nothing when there is none.
+    fn String(self, path String) Option<String> {
+        const node = self.Find(path) else {
+            return .None
+        }
+        self.AsString(node)
+    }
+
+    // Returns the integer at a path, or nothing when there is none.
+    fn Integer(self, path String) Option<i64> {
+        const node = self.Find(path) else {
+            return .None
+        }
+        self.AsInteger(node)
+    }
+
+    // Returns the number at a path, or nothing when there is none.
+    fn Float(self, path String) Option<f64> {
+        const node = self.Find(path) else {
+            return .None
+        }
+        self.AsFloat(node)
+    }
+
+    // Returns the boolean at a path, or nothing when there is none.
+    fn Bool(self, path String) Option<bool> {
+        const node = self.Find(path) else {
+            return .None
+        }
+        self.AsBool(node)
+    }
+
+    // Tells whether a value is the same as one of another document, or of this
+    // one. The order of keys and the way numbers are written do not count, so
+    // `1.0` is `1`.
+    fn Same(self, node Node, other Document, value Node) bool {
+        const code = self.code(node)
+        const against = other.code(value)
+        if code == 3 || code == 4 {
+            if against != 3 && against != 4 return false
+            return sameNumber(self.stringOf(node), other.stringOf(value))
+        }
+        if code != against return false
+        if code == 5 return self.stringOf(node) == other.stringOf(value)
+        if code < 6 return true
+        if code == 7 {
+            // The keys count both ways, for one can be there more than once.
+            // The values are compared once, or deep maps would take for ever.
+            return other.holdsKeys(value, self, node) &&
+                self.holdsMap(node, other, value)
+        }
+        self.sameList(node, other, value)
+    }
+
+    fn sameList(self, node Node, other Document, value Node) bool {
+        if self.Len(node) != other.Len(value) return false
+        var at usize = 0
+        while at < self.Len(node) {
+            const left = self.kid(node, at)
+            if !self.Same(left, other, other.kid(value, at)) return false
+            at += 1
+        }
+        true
+    }
+
+    // Tells whether another map has every key of this one.
+    fn holdsKeys(self, node Node, other Document, value Node) bool {
+        var at usize = 0
+        while at < self.Len(node) {
+            const key = self.stringOf(self.kid(node, at * 2))
+            if other.Field(value, key).IsNone() return false
+            at += 1
+        }
+        true
+    }
+
+    fn holdsMap(self, node Node, other Document, value Node) bool {
+        var at usize = 0
+        while at < self.Len(node) {
+            const key = self.stringOf(self.kid(node, at * 2))
+            const mine = self.Field(node, key) else {
+                return false
+            }
+            const found = other.Field(value, key) else {
+                return false
+            }
+            if !self.Same(mine, other, found) return false
+            at += 1
+        }
+        true
+    }
+
+    // Writes the document without blanks.
+    fn Text(self) String {
+        self.TextOf(self.Root())
+    }
+
+    // Writes a value without blanks.
+    fn TextOf(self, node Node) String {
+        var into = NewWriter()
+        into.Value(self, node)
+        const out = into.Finish() else {
+            return ""
+        }
+        out
+    }
+
+    // Writes the document with a line for each value, for people to read.
+    fn Pretty(self) String {
+        var into = NewPrettyWriter()
+        into.Value(self, self.Root())
+        const out = into.Finish() else {
+            return ""
+        }
+        out
+    }
+}
+
+fn unescaped(part octets.Octets) Option<octets.Octets> {
+    var out = octets.New()
+    var at usize = 0
+    while at < part.Len() {
+        var code = part.At(at)
+        if code == 126 {
+            at += 1
+            if at == part.Len() return .None
+            const next = part.At(at)
+            if next != 48 && next != 49 return .None
+            code = 126 if next == 48 else 47
+        }
+        out.Push(code)
+        at += 1
+    }
+    .Some(out)
+}
+
+fn same(value usize) usize {
+    value
+}
+
+fn nameOf(map usize, key String) String {
+    format.Usize(map) + "." + key
+}
+
+fn documentOf($reader reader, root usize) Document {
+    const reader {
+        data size at nodes kids waiting depth wrong
+    } = reader
+    var out = Document {
+        data = data
+        nodes = nodes
+        kids = kids
+        names = vec.NewMap<usize>()
+        root = root
+    }
+    var index usize = 0
+    while index < out.nodes.Len() / 5 {
+        const node = Node { index = index }
+        index += 1
+        if out.code(node) != 7 || out.Len(node) <= 16 {
+            continue
+        }
+        var place usize = 0
+        while place < out.Len(node) {
+            const key = out.stringOf(out.kid(node, place * 2))
+            const value = out.kid(node, place * 2 + 1).index
+            discard out.names.Set(nameOf(node.index, key), value)
+            place += 1
+        }
+    }
+    out
+}

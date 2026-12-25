@@ -1,0 +1,350 @@
+package jsontree
+
+import octets
+import std.format
+import std.text
+import vec
+
+// Every value takes five words: its kind, a range and where it is written. The
+// range of a string is its text, which stands behind the source when it has
+// escapes. That of a list or map is its values among the `kids`, where a map
+// has its keys and values in turn.
+struct reader {
+    data octets.Octets
+    size usize
+    at usize
+    nodes vec.Words
+    kids vec.Words
+    // Holds the values of lists and maps that are not ended yet.
+    waiting vec.Words
+    depth i32
+    wrong String
+
+    fn fail(&self, reason String) void {
+        if self.wrong != "" return
+        var line usize = 1
+        var column usize = 1
+        var at usize = 0
+        while at < self.at && at < self.size {
+            const code = self.data.At(at)
+            // The later bytes of a character take no column.
+            if code < 128 || code > 191 {
+                column += 1
+            }
+            if code == 10 {
+                line += 1
+                column = 1
+            }
+            at += 1
+        }
+        self.wrong = "line " + format.Usize(line) + ", column " +
+            format.Usize(column) + ": " + reason
+    }
+
+    fn ok(self) bool {
+        self.wrong == ""
+    }
+
+    // Returns the next byte without taking it, or zero at the end.
+    fn peek(self) u64 {
+        if self.at >= self.size return 0
+        self.data.At(self.at)
+    }
+
+    fn blanks(&self) void {
+        while self.at < self.size {
+            const code = self.data.At(self.at)
+            if code != 32 && code != 10 && code != 13 && code != 9 return
+            self.at += 1
+        }
+    }
+
+    fn add(&self, kind u64, from usize, end usize, start usize) usize {
+        const index = self.nodes.Len() / 5
+        self.nodes.Push(kind)
+        self.nodes.Push(u64.From(from))
+        self.nodes.Push(u64.From(end))
+        self.nodes.Push(u64.From(start))
+        self.nodes.Push(u64.From(self.at))
+        index
+    }
+
+    fn value(&self) usize {
+        const code = self.peek()
+        if code == 34 return self.string()
+        if code == 123 return self.group(true)
+        if code == 91 return self.group(false)
+        if code == 116 return self.word("true", 2)
+        if code == 102 return self.word("false", 1)
+        if code == 110 return self.word("null", 0)
+        self.number()
+    }
+
+    fn word(&self, word String, kind u64) usize {
+        const start = self.at
+        const letters = octets.FromText(word)
+        if !self.data.Holds(letters, start) ||
+            start + letters.Len() > self.size {
+            self.fail("expected a value")
+            return 0
+        }
+        self.at += letters.Len()
+        self.add(kind, start, start, start)
+    }
+
+    fn digits(&self) void {
+        const start = self.at
+        while self.peek() >= 48 && self.peek() <= 57 {
+            self.at += 1
+        }
+        if self.at == start {
+            self.fail("expected a digit")
+        }
+    }
+
+    fn number(&self) usize {
+        const start = self.at
+        if self.peek() == 45 {
+            self.at += 1
+        }
+        const first = self.peek()
+        if first < 48 || first > 57 {
+            self.fail("expected a value")
+            return 0
+        }
+        if first == 48 {
+            self.at += 1
+        } else {
+            self.digits()
+        }
+        const end = self.at
+        if self.peek() == 46 {
+            self.at += 1
+            self.digits()
+        }
+        if self.peek() == 101 || self.peek() == 69 {
+            self.at += 1
+            if self.peek() == 43 || self.peek() == 45 {
+                self.at += 1
+            }
+            self.digits()
+        }
+        const kind u64 = 3 if self.at == end else 4
+        self.add(kind, start, self.at, start)
+    }
+
+    fn string(&self) usize {
+        const start = self.at
+        self.at += 1
+        while self.at < self.size {
+            const code = self.data.At(self.at)
+            if code == 34 {
+                self.at += 1
+                return self.add(5, start + 1, self.at - 1, start)
+            }
+            if code == 92 return self.escaped(start)
+            if code < 32 {
+                self.fail("a string holds a sign that needs an escape")
+                return 0
+            }
+            self.at += 1
+        }
+        self.fail("a string does not end")
+        0
+    }
+
+    // Reads a string with escapes, from the first one on. Its text goes behind
+    // everything else.
+    fn escaped(&self, start usize) usize {
+        const from = self.data.Len()
+        var plain = start + 1
+        while self.at < self.size && self.ok() {
+            const code = self.data.At(self.at)
+            if code < 32 {
+                self.fail("a string holds a sign that needs an escape")
+                return 0
+            }
+            if code != 34 && code != 92 {
+                self.at += 1
+                continue
+            }
+            const part = self.data.Part(plain, self.at)
+            self.data.Add(part)
+            self.at += 1
+            if code == 34 return self.add(5, from, self.data.Len(), start)
+            self.escape()
+            plain = self.at
+        }
+        self.fail("a string does not end")
+        0
+    }
+
+    fn escape(&self) void {
+        const code = self.peek()
+        const signs = octets.FromText("\"\\/bfnrt")
+        const place = signs.Find(code, 0) else {
+            if code == 117 {
+                self.unicode()
+                return
+            }
+            self.fail("unknown escape")
+            return
+        }
+        const means = octets.FromHex("225c2f080c0a0d09") else {
+            return
+        }
+        self.at += 1
+        self.data.Push(means.At(place))
+    }
+
+    fn unit(&self) u64 {
+        self.at += 1
+        var out u64 = 0
+        var left = 4
+        while left > 0 {
+            const digit = hexOf(self.peek())
+            if digit > 15 {
+                self.fail("expected four hexadecimal digits")
+                return 0
+            }
+            out = out * 16 + digit
+            self.at += 1
+            left -= 1
+        }
+        out
+    }
+
+    fn unicode(&self) void {
+        const first = self.unit()
+        if first < 0xD800 || first > 0xDFFF {
+            self.character(first)
+            return
+        }
+        // Two halves make a character beyond 16 bits.
+        const more = octets.FromText("\\u")
+        if first < 0xDC00 && self.data.Holds(more, self.at) {
+            self.at += 1
+            const second = self.unit()
+            if second >= 0xDC00 && second <= 0xDFFF {
+                const high = (first - 0xD800) * 1024
+                self.character(0x10000 + high + second - 0xDC00)
+                return
+            }
+        }
+        self.fail("half of a character stands alone")
+    }
+
+    fn character(&self, code u64) void {
+        if code < 0x80 {
+            self.data.Push(code)
+            return
+        }
+        if code < 0x800 {
+            self.data.Push(0xC0 | (code >> 6))
+            self.data.Push(0x80 | (code & 63))
+            return
+        }
+        if code < 0x10000 {
+            self.data.Push(0xE0 | (code >> 12))
+        } else {
+            self.data.Push(0xF0 | (code >> 18))
+            self.data.Push(0x80 | ((code >> 12) & 63))
+        }
+        self.data.Push(0x80 | ((code >> 6) & 63))
+        self.data.Push(0x80 | (code & 63))
+    }
+
+    // Reads a map or a list.
+    fn group(&self, map bool) usize {
+        const start = self.at
+        const base = self.waiting.Len()
+        const close u64 = 125 if map else 93
+        self.at += 1
+        self.depth += 1
+        if self.depth > 512 {
+            self.fail("values nest too deeply")
+        }
+        self.blanks()
+        var more = self.peek() != close
+        while more && self.ok() {
+            if map {
+                self.key()
+            }
+            self.blanks()
+            const inner = self.value()
+            self.waiting.Push(u64.From(inner))
+            self.blanks()
+            more = self.peek() == 44
+            if more {
+                self.at += 1
+                self.blanks()
+            }
+        }
+        if self.ok() && self.peek() != close {
+            self.fail("expected a comma or the end of the " + groupName(map))
+        }
+        if !self.ok() return 0
+        self.at += 1
+        self.depth -= 1
+        const from = self.kids.Len()
+        var at = base
+        while at < self.waiting.Len() {
+            self.kids.Push(self.waiting.At(at))
+            at += 1
+        }
+        self.waiting.Resize(base, 0)
+        self.add(7 if map else 6, from, self.kids.Len(), start)
+    }
+
+    fn key(&self) void {
+        if self.peek() != 34 {
+            self.fail("expected a key in quotes")
+            return
+        }
+        const key = self.string()
+        self.waiting.Push(u64.From(key))
+        self.blanks()
+        if self.peek() != 58 {
+            self.fail("expected a colon after the key")
+            return
+        }
+        self.at += 1
+    }
+}
+
+fn groupName(map bool) String {
+    if map return "map"
+    "list"
+}
+
+fn hexOf(code u64) u64 {
+    if code >= 48 && code <= 57 return code - 48
+    const small = code | 32
+    if small >= 97 && small <= 102 return small - 87
+    99
+}
+
+// Reads a document. The error tells the line and the column. Numbers of any
+// size are kept as they are written.
+fn Parse(source String) Result<Document, String> {
+    const data = octets.FromText(source)
+    const size = data.Len()
+    var reader = reader {
+        data = data
+        size = size
+        at = 0
+        nodes = vec.NewWords()
+        kids = vec.NewWords()
+        waiting = vec.NewWords()
+        depth = 0
+        wrong = ""
+    }
+    reader.blanks()
+    const root = reader.value()
+    reader.blanks()
+    if reader.ok() && reader.at < size {
+        reader.fail("there is more after the value")
+    }
+    if !reader.ok() return .Err(text.Copy(reader.wrong))
+    .Ok(documentOf($reader, root))
+}

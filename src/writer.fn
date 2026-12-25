@@ -1,0 +1,246 @@
+package jsontree
+
+import octets
+import reals
+import std.format
+import std.text
+import vec
+
+struct level {
+    map bool
+    // Counts what it holds: values of a list, keys and values of a map.
+    count usize
+}
+
+// Writes JSON value by value. Every value goes into the list or map that was
+// started last. A mistake in the order is told by `Finish`.
+struct Writer {
+    out octets.Octets
+    open vec.Vec<level>
+    pretty bool
+    done bool
+    wrong String
+
+    fn fail(&self, reason String) void {
+        if self.wrong == "" {
+            self.wrong = text.Copy(reason)
+        }
+    }
+
+    // Returns the list or map that is open, or one that stands for the
+    // document.
+    fn top(self) level {
+        var out = level { map = false count = 0 }
+        if self.open.IsEmpty() return out
+        const last = self.open.Len() - 1
+        discard self.open.Visit(last, fn(level level) void capture(&out) {
+            out = level
+        })
+        out
+    }
+
+    fn line(&self) void {
+        if !self.pretty return
+        self.out.Push(10)
+        var left = self.open.Len() * 2
+        while left > 0 {
+            self.out.Push(32)
+            left -= 1
+        }
+    }
+
+    // Puts what comes before a value or a key, and counts it.
+    fn before(&self, key bool) void {
+        if self.open.IsEmpty() {
+            if self.done {
+                self.fail("a document holds one value")
+            }
+            self.done = true
+            return
+        }
+        const top = self.top()
+        const isKey = top.map && top.count % 2 == 0
+        if isKey != key {
+            self.fail("a key has no place here" if key else "a map needs a key")
+        }
+        if key || !top.map {
+            if top.count > 0 {
+                self.out.Push(44)
+            }
+            self.line()
+        }
+        const last = self.open.Len() - 1
+        discard self.open.Edit(last, fn(&level level) void {
+            level.count += 1
+        })
+    }
+
+    fn word(&self, written String) void {
+        self.before(false)
+        self.out.AddText(written)
+    }
+
+    fn start(&self, map bool) void {
+        self.before(false)
+        self.out.Push(123 if map else 91)
+        self.open.Push(level { map = map count = 0 })
+    }
+
+    // Starts a map. What follows goes into it up to its `End`.
+    fn StartMap(&self) void {
+        self.start(true)
+    }
+
+    // Starts a list. What follows goes into it up to its `End`.
+    fn StartList(&self) void {
+        self.start(false)
+    }
+
+    // Ends the list or map that was started last.
+    fn End(&self) void {
+        const level = self.open.Pop() else {
+            self.fail("nothing is open")
+            return
+        }
+        if level.map && level.count % 2 == 1 {
+            self.fail("a key has no value")
+        }
+        if level.count > 0 {
+            self.line()
+        }
+        self.out.Push(125 if level.map else 93)
+    }
+
+    // Puts a key into a map. Its value comes next.
+    fn Key(&self, name String) void {
+        self.before(true)
+        self.quote(name)
+        self.out.Push(58)
+        if self.pretty {
+            self.out.Push(32)
+        }
+    }
+
+    fn quote(&self, value String) void {
+        const data = octets.FromText(value)
+        self.out.Push(34)
+        var plain usize = 0
+        var at usize = 0
+        while at < data.Len() {
+            const code = data.At(at)
+            if code < 32 || code == 34 || code == 92 {
+                self.out.AddPart(data, plain, at)
+                self.out.AddText(escapeOf(code))
+                plain = at + 1
+            }
+            at += 1
+        }
+        self.out.AddPart(data, plain, at)
+        self.out.Push(34)
+    }
+
+    // Puts a string.
+    fn String(&self, value String) void {
+        self.before(false)
+        self.quote(value)
+    }
+
+    // Puts an integer.
+    fn Integer(&self, value i64) void {
+        self.word(format.I64(value))
+    }
+
+    // Puts a real number, in the shortest form that reads back the same. JSON
+    // has no infinite numbers, so those are a mistake.
+    fn Float(&self, value f64) void {
+        const written = reals.Shortest(value)
+        if written == "" {
+            self.fail("JSON has no infinite numbers")
+        }
+        self.word(written)
+    }
+
+    // Puts a boolean.
+    fn Bool(&self, value bool) void {
+        self.word("true" if value else "false")
+    }
+
+    // Puts a null.
+    fn Null(&self) void {
+        self.word("null")
+    }
+
+    // Puts a value of a document with all that it holds. Numbers stay as they
+    // are written there.
+    fn Value(&self, from Document, node Node) void {
+        const code = from.code(node)
+        if code == 5 {
+            self.String(from.stringOf(node))
+            return
+        }
+        if code < 6 {
+            self.word(from.Raw(node))
+            return
+        }
+        self.start(code == 7)
+        var at usize = 0
+        while at < from.Len(node) {
+            if code == 7 {
+                self.Key(from.stringOf(from.kid(node, at * 2)))
+                self.Value(from, from.kid(node, at * 2 + 1))
+            } else {
+                self.Value(from, from.kid(node, at))
+            }
+            at += 1
+        }
+        self.End()
+    }
+
+    // Returns the text and leaves the writer empty. The error tells which call
+    // had no place.
+    fn Finish(&self) Result<String, String> {
+        if self.wrong != "" return .Err(text.Copy(self.wrong))
+        if !self.open.IsEmpty() return .Err("a list or map is not ended")
+        if !self.done return .Err("nothing is written")
+        if self.pretty {
+            self.out.Push(10)
+        }
+        const out = self.out.Text() else {
+            return .Err("the text is not UTF-8")
+        }
+        self.out.Clear()
+        self.done = false
+        .Ok(out)
+    }
+}
+
+fn escapeOf(code u64) String {
+    if code == 34 return "\\\""
+    if code == 92 return "\\\\"
+    if code == 10 return "\\n"
+    if code == 13 return "\\r"
+    if code == 9 return "\\t"
+    var digits = octets.New()
+    digits.PushBig(code, 2)
+    "\\u" + digits.Hex()
+}
+
+fn writer(pretty bool) Writer {
+    Writer {
+        out = octets.New()
+        open = vec.New<level>()
+        pretty = pretty
+        done = false
+        wrong = ""
+    }
+}
+
+// Makes a writer for one document without blanks.
+fn NewWriter() Writer {
+    writer(false)
+}
+
+// Makes a writer for one document with a line for each value.
+fn NewPrettyWriter() Writer {
+    writer(true)
+}
