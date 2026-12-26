@@ -237,7 +237,8 @@ struct Document {
         const code = self.code(node)
         if code != 3 && code != 4 return .None
         const found = reals.Scan(self.stringOf(node))
-        if found.Overflow return .None
+        // What is told as too large may only be very near to zero.
+        if found.Overflow && reals.Abs(found.Value) > 1.0 return .None
         .Some(found.Value)
     }
 

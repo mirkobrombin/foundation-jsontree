@@ -288,3 +288,20 @@ test "documents are written" {
     }) == "nothing is open")
     expect(mistake(fn(&into Writer) void {}) == "nothing is written")
 }
+
+fn isNumber(document Document, path String, wanted f64) bool {
+    const found = document.Float(path) else {
+        return false
+    }
+    found == wanted
+}
+
+test "the smallest numbers are numbers" {
+    const document = Parse("[5e-324, -2e-310, 1e400, 1e-400]") else reason {
+        panic(reason)
+    }
+    expect(isNumber(document, "0", 5e-324))
+    expect(isNumber(document, "1", -2e-310))
+    expect(document.Float("2").IsNone())
+    expect(isNumber(document, "3", 0.0))
+}
